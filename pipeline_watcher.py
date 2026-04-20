@@ -608,7 +608,9 @@ def run_check(config: dict) -> None:
                 action = "pr-required"
 
         if action == "auto-cancel":
-            ok = action_cancel_stage(base_url, secret, stage)
+            # Strip Mimi's internal "webhook-" prefix — the API expects the real stage name.
+            base_stage = stage.removeprefix("webhook-")
+            ok = action_cancel_stage(base_url, secret, base_stage)
             outcome = "cancelled" if ok else "failed"
             log.info(f"    cancel-stage → {outcome}")
 
