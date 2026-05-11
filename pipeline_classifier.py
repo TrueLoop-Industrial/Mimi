@@ -19,11 +19,20 @@ log = logging.getLogger("mimi.classifier")
 # Statuses that indicate a problem
 _FAILURE_STATUSES = {"failed", "partial", "stale"}
 
+# Stages where a "success" with zero processed companies should still be
+# treated as suspicious. These are work stages, not status/reporting probes.
+_WORK_STAGE_CODES = {"02", "06", "07", "10", "13", "14", "15", "16"}
+
 # Stages that are noise / not worth classifying
 _SKIP_STAGES = {"webhook-stream_processor"}
 
 # Default action when Claude is unavailable or returns garbage
 _SAFE_DEFAULT_ACTION = "monitor"
+
+
+def _stage_code(stage: str) -> str:
+    base = stage.removeprefix("webhook-")
+    return base.split("_")[0]
 
 
 def enrich_issues(status: dict, observations: dict) -> list[dict]:
@@ -52,7 +61,20 @@ def enrich_issues(status: dict, observations: dict) -> list[dict]:
     for stage, runs in by_stage.items():
         latest = runs[0]
         exec_status = latest.get("execution_status", "")
-        if exec_status not in _FAILURE_STATUSES:
+        total_errors = latest.get("total_errors") or 0
+        processed = latest.get("total_companies_processed") or 0
+        success_with_errors = exec_status == "success" and total_errors > 0
+        zero_work_success = (
+            exec_status == "success"
+            and processed == 0
+            and _stage_code(stage) in _WORK_STAGE_CODES
+        )
+
+        if (
+            exec_status not in _FAILURE_STATUSES
+            and not success_with_errors
+            and not zero_work_success
+        ):
             continue
 
         # Already resolved in observations — skip unless it just re-appeared
@@ -62,9 +84,14 @@ def enrich_issues(status: dict, observations: dict) -> list[dict]:
 
         issues.append({
             "stage": stage,
-            "latest_status": exec_status,
-            "total_errors": latest.get("total_errors") or 0,
-            "companies_processed": latest.get("total_companies_processed") or 0,
+            "latest_status": (
+                "success_with_errors" if success_with_errors
+                else "zero_work_success" if zero_work_success
+                else exec_status
+            ),
+            "raw_execution_status": exec_status,
+            "total_errors": total_errors,
+            "companies_processed": processed,
             "duration_seconds": latest.get("duration_seconds"),
             "first_error": latest.get("first_error"),
             "start_time": latest.get("start_time"),
@@ -129,6 +156,8 @@ def classify_issues(
         "  pr-required  — persistent failure needs a code fix; dispatch Mimi agent\n\n"
         "RULES:\n"
         "- 'stale' execution_status = process hung → prefer auto-cancel\n"
+        "- 'success_with_errors' = status says success but errors were logged → prefer monitor first, escalate if repeated\n"
+        "- 'zero_work_success' = work stage succeeded without processing rows → prefer monitor first, escalate if repeated\n"
         "- 0 consecutive_failures = first sight → prefer monitor unless obviously hung\n"
         "- consecutive_failures >= 2 and last_action was auto-fix → escalate to pr-required\n"
         "- webhook-* stages are trigger noise; prefer monitor or suppress\n"
@@ -211,6 +240,14 @@ def _default_for(issue: dict) -> dict:
         action = "auto-cancel"
         classification = "NEW" if consec == 0 else "ONGOING"
         reason = f"Stage is stale (hung process); cancelling so it can be re-triggered."
+    elif exec_status in {"success_with_errors", "zero_work_success"}:
+        classification = "NEW" if consec == 0 else "ONGOING"
+        if consec >= 2:
+            action = "pr-required"
+            reason = f"Stage has repeated {exec_status.replace('_', ' ')} observations; code-level investigation is needed."
+        else:
+            action = "monitor"
+            reason = f"Stage reported {exec_status.replace('_', ' ')}; watching one more cycle before acting."
     elif consec == 0:
         action = "monitor"
         classification = "NEW"

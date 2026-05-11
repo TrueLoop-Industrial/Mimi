@@ -105,6 +105,31 @@ _RESOLVED_TTL_DAYS = 30
 # second should be treated as a corrupt timestamp and re-derived.
 _CORRUPT_RESOLVED_TS = "2026-03-26T09:15:00.000000+00:00"
 
+# Stages where a zero-company success is a meaningful success signal.
+# Most work stages should process rows; treating zero-work successes as
+# self-heals hides real failures.
+_ZERO_WORK_SUCCESS_OK = {"webhook-coverage_snapshot", "coverage_snapshot"}
+
+
+def _base_stage_name(stage: str) -> str:
+    """Return the actual pipeline stage name without Mimi/webhook decoration."""
+    return stage.removeprefix("webhook-")
+
+
+def _stage_file_prefix(stage: str) -> str:
+    return _base_stage_name(stage).split("_")[0]
+
+
+def _is_meaningful_success(run: dict) -> bool:
+    if run.get("execution_status") != "success":
+        return False
+    if (run.get("total_errors") or 0) > 0:
+        return False
+
+    stage = run.get("workflow_name", "")
+    processed = run.get("total_companies_processed") or 0
+    return processed > 0 or stage in _ZERO_WORK_SUCCESS_OK
+
 
 def _sanitise_observations(obs: dict) -> dict:
     """
@@ -323,14 +348,15 @@ _FETCH_MAX_RETRIES = 3
 _FETCH_BACKOFF_BASE = 5  # seconds; doubles each retry (5 → 10 → 20)
 
 
-def fetch_status(base_url: str, secret: str) -> dict:
+def fetch_status(base_url: str, secret: str, health_path: str = "/api/admin/status") -> dict:
     """
     Fetch the admin status snapshot with exponential backoff retry.
     Raises on final failure so callers can log and skip the cycle.
     """
     import time as _time
 
-    url = f"{base_url.rstrip('/')}/api/admin/status"
+    path = health_path if health_path.startswith("/") else f"/{health_path}"
+    url = f"{base_url.rstrip('/')}{path}"
     headers = {"Authorization": f"Bearer {secret}"}
     last_exc: Exception | None = None
 
@@ -373,10 +399,11 @@ def _post(base_url: str, secret: str, path: str, body: dict, timeout: int = 30) 
 
 
 def action_run_stage(base_url: str, secret: str, stage: str) -> bool:
+    base_stage = _base_stage_name(stage)
     return _post(
         base_url, secret,
         "/api/admin/run-stage",
-        {"stage_name": stage, "batch_size": 500, "country": "GB"},
+        {"stage_name": base_stage, "batch_size": 500, "country": "GB"},
     )
 
 
@@ -431,8 +458,8 @@ def auto_retry_stage(stage: str, config: dict, observations: dict) -> AutoRetryR
 
 def draft_fix(issue: dict, config: dict) -> DraftFixResult:
     """
-    Dispatch a pr-required issue to Mimi's TaskOrchestrator using the
-    pipeline_fix_reactive template. Retries once on failure.
+    Dispatch a pr-required issue to Mimi's TaskOrchestrator with a
+    self-contained task description. Retries once on failure.
     Returns DraftFixResult with branch, success, and error.
     """
     mimi_dir = str(MIMI_DIR)
@@ -455,16 +482,24 @@ def draft_fix(issue: dict, config: dict) -> DraftFixResult:
     ts = datetime.now(timezone.utc).strftime("%m%d%H%M")
     task_id = f"mimi-fix-{safe}-{ts}"
 
+    base_stage = _base_stage_name(stage)
+    description = (
+        f"Pipeline stage {stage} has been classified as requiring a code fix.\n"
+        f"Underlying stage: {base_stage}\n"
+        f"Reason: {issue.get('reason', 'No classifier reason supplied.')}\n\n"
+        "Diagnose the root cause and apply the smallest safe fix. Read the "
+        "stage script first, check recent git history for that script, and run "
+        "the relevant backend tests before calling task_complete."
+    )
+
     task = {
         "id": task_id,
-        "template": "pipeline_fix_reactive",
-        "stage": stage,
-        "issue_description": issue.get("reason", ""),
-        "failure_pattern": issue.get("pr_description", f"Pipeline stage {stage} has been failing repeatedly."),
+        "description": description,
+        "stage": base_stage,
         "provider": "claude",
         "scope": "backend/pipeline/",
         "context": [
-            f"backend/pipeline/{stage.split('_')[0]}*.py",
+            f"backend/pipeline/{_stage_file_prefix(stage)}*.py",
             "backend/pipeline/lib/uk_ingestor.py",
         ],
     }
@@ -477,12 +512,13 @@ def draft_fix(issue: dict, config: dict) -> DraftFixResult:
             orch = TaskOrchestrator(str(CONFIG_FILE))
             task_result = orch.run_task(task)
             branch = task_result.get("branch", "")
-            if branch:
+            status = task_result.get("status", "unknown")
+            if branch and status == "complete":
                 log.info(f"    Orchestrator finished — branch: {branch}")
                 return {"branch": branch, "success": True, "error": None}
-            last_error = "orchestrator returned empty branch"
+            last_error = task_result.get("error") or f"orchestrator status: {status}"
             log.warning(
-                f"    Attempt {attempt}: empty branch — "
+                f"    Attempt {attempt}: {last_error} — "
                 f"{'retrying' if attempt < max_attempts else 'giving up'}"
             )
         except Exception as exc:
@@ -529,7 +565,7 @@ def _resolve_self_healed(status: dict, observations: dict) -> list[str]:
         if not runs:
             continue
         latest = runs[0]  # Most recent run (desc order)
-        if latest.get("execution_status") == "success":
+        if _is_meaningful_success(latest):
             mark_resolved(observations, stage)
             resolved.append(stage)
             log.info(
@@ -549,10 +585,12 @@ def run_check(config: dict) -> None:
     watcher_cfg = config["watcher"]
     base_url: str = watcher_cfg["base_url"]
     secret: str = watcher_cfg["admin_secret"]
+    health_path: str = watcher_cfg.get("health_path", "/api/admin/status")
+    actions_enabled: bool = watcher_cfg.get("actions_enabled", False)
 
     log.info("Fetching status snapshot...")
     try:
-        status = fetch_status(base_url, secret)
+        status = fetch_status(base_url, secret, health_path)
     except Exception as exc:
         log.error(f"Status fetch failed: {exc}")
         return
@@ -602,17 +640,24 @@ def run_check(config: dict) -> None:
         log.info(f"    reason: {reason}")
 
         if action == "auto-fix":
-            retry_result = auto_retry_stage(stage, config, observations)
-            outcome = retry_result["outcome"]
-            if retry_result["escalated"]:
-                action = "pr-required"
+            if actions_enabled:
+                retry_result = auto_retry_stage(stage, config, observations)
+                outcome = retry_result["outcome"]
+                if retry_result["escalated"]:
+                    action = "pr-required"
+            else:
+                outcome = "auto_fix_disabled"
+                log.info("    auto-fix disabled by watcher config")
 
         if action == "auto-cancel":
-            # Strip Mimi's internal "webhook-" prefix — the API expects the real stage name.
-            base_stage = stage.removeprefix("webhook-")
-            ok = action_cancel_stage(base_url, secret, base_stage)
-            outcome = "cancelled" if ok else "failed"
-            log.info(f"    cancel-stage → {outcome}")
+            if actions_enabled:
+                base_stage = _base_stage_name(stage)
+                ok = action_cancel_stage(base_url, secret, base_stage)
+                outcome = "cancelled" if ok else "failed"
+                log.info(f"    cancel-stage → {outcome}")
+            else:
+                outcome = "auto_cancel_disabled"
+                log.info("    auto-cancel disabled by watcher config")
 
         if action == "pr-required":
             existing_branch = observations.get("stages", {}).get(stage, {}).get("pr_branch")
@@ -620,6 +665,9 @@ def run_check(config: dict) -> None:
                 log.info(f"    PR already open: {existing_branch} — suppressing")
                 action = "suppress"
                 outcome = f"existing_pr:{existing_branch}"
+            elif not actions_enabled:
+                outcome = "dispatch_disabled"
+                log.info("    dispatch disabled by watcher config")
             else:
                 log.info(f"    Dispatching to Mimi orchestrator...")
                 fix_result = draft_fix(result, config)
@@ -737,7 +785,10 @@ def main() -> None:
         )
         sys.exit(1)
 
-    interval = args.interval or config["watcher"].get("interval_seconds", 900)
+    interval = args.interval or config["watcher"].get(
+        "check_interval_seconds",
+        config["watcher"].get("interval_seconds", 900),
+    )
 
     if args.once:
         run_check(config)

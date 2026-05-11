@@ -3,11 +3,11 @@
 # ─────────────────────────────────────────────────
 
 # Absolute path to your project root
-workspace: /Users/herbert-johnignacio/Desktop/Project Succession
+workspace: /Users/herbert-johnignacio/Developer/Project Perpetua
 
 # Worktree directory (default: sibling to workspace)
 # Each task gets an isolated worktree here — your main workspace stays untouched
-# worktree_root: /Users/herbert-johnignacio/Desktop/.perpetua-worktrees
+worktree_root: /Users/herbert-johnignacio/Developer/.mimi-worktrees
 
 # ── LLM Provider ─────────────────────────────────
 # Default provider for all tasks (override per-task in tasks.yaml)
@@ -122,7 +122,9 @@ templates:
 # Used by overnight.py and pipeline_watcher.py — do not remove.
 watcher:
   base_url: "http://localhost:3000"
+  health_path: "/api/admin/pipeline-health"
   admin_secret: "${ADMIN_STATUS_SECRET}"   # reads from env at runtime
+  actions_enabled: false                    # watcher observes; overnight fix mode dispatches separately
   check_interval_seconds: 900              # 15 min between polls (--daemon mode)
   auto_fix_max_retries: 2                  # retry a failing stage this many times before pr-required
   max_fix_cost_usd: 1.00                   # abort overnight fix loop if cumulative cost exceeds this

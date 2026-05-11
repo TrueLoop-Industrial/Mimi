@@ -121,6 +121,14 @@ FIX_COST_PER_DISPATCH = (
 )
 
 
+def _base_stage_name(stage: str) -> str:
+    return stage.removeprefix("webhook-")
+
+
+def _stage_file_prefix(stage: str) -> str:
+    return _base_stage_name(stage).split("_")[0]
+
+
 # ── Config loading ─────────────────────────────────────────────────────
 
 def load_config() -> dict:
@@ -141,6 +149,67 @@ def load_config() -> dict:
         )
 
     return config
+
+
+def run_preflight(config: dict) -> dict:
+    """Check whether Mimi can safely observe and dispatch fixes."""
+    checks: list[dict] = []
+
+    def add(name: str, passed: bool, detail: str = "") -> None:
+        checks.append({"name": name, "passed": passed, "detail": detail})
+
+    workspace = Path(config.get("workspace", "")).expanduser()
+    add("workspace_exists", workspace.is_dir(), str(workspace))
+
+    if workspace.is_dir():
+        try:
+            result = subprocess.run(
+                ["git", "rev-parse", "--is-inside-work-tree"],
+                cwd=str(workspace),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            add("workspace_is_git_repo", result.returncode == 0 and result.stdout.strip() == "true")
+        except Exception as exc:
+            add("workspace_is_git_repo", False, str(exc))
+
+        base_branch = config.get("base_branch", "main")
+        try:
+            result = subprocess.run(
+                ["git", "show-ref", "--verify", f"refs/heads/{base_branch}"],
+                cwd=str(workspace),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            add("base_branch_exists", result.returncode == 0, base_branch)
+        except Exception as exc:
+            add("base_branch_exists", False, str(exc))
+    else:
+        add("workspace_is_git_repo", False)
+        add("base_branch_exists", False, config.get("base_branch", "main"))
+
+    worktree_root = Path(config.get("worktree_root", workspace.parent / ".mimi-worktrees")).expanduser()
+    try:
+        worktree_root.mkdir(parents=True, exist_ok=True)
+        add("worktree_root_writable", os.access(worktree_root, os.W_OK), str(worktree_root))
+    except Exception as exc:
+        add("worktree_root_writable", False, str(exc))
+
+    watcher = config.get("watcher", {})
+    add("admin_secret_present", bool(watcher.get("admin_secret") and not str(watcher.get("admin_secret")).startswith("${")))
+    add("anthropic_key_present", bool(os.environ.get("ANTHROPIC_API_KEY")))
+    add("health_path_configured", bool(watcher.get("health_path")), watcher.get("health_path", ""))
+
+    templates = config.get("templates", {})
+    malformed = [name for name, data in templates.items() if "description" not in data]
+    add("templates_have_descriptions", not malformed, ", ".join(malformed))
+
+    return {
+        "ok": all(c["passed"] for c in checks),
+        "checks": checks,
+    }
 
 
 # ── Pipeline status fetch ──────────────────────────────────────────────
@@ -407,8 +476,10 @@ def dispatch_fix_task(
     ts = datetime.now(timezone.utc).strftime("%m%d%H%M")
     task_id = f"mimi-overnight-{safe}-{ts}"
 
+    base_stage = _base_stage_name(stage)
     description = pr_description or (
         f"Pipeline stage {stage} has been failing ({classification}).\n"
+        f"Underlying stage: {base_stage}\n"
         f"Reason: {reason}\n\n"
         f"Investigate the root cause and apply a minimal fix. "
         f"Read the stage script, check git history, look at the error pattern."
@@ -420,8 +491,8 @@ def dispatch_fix_task(
         "provider": "claude",
         "model": "claude-sonnet-4-6",
         "scope": "backend/pipeline/",
-        "context_files": [
-            f"backend/pipeline/{stage.split('_')[0]}*.py",
+        "context": [
+            f"backend/pipeline/{_stage_file_prefix(stage)}*.py",
             "backend/pipeline/lib/uk_ingestor.py",
         ],
     }
@@ -464,6 +535,7 @@ def run_observe(config: dict, dry_run: bool = False) -> dict:
     summary: dict = {
         "mode": "observe",
         "started_at": datetime.now(timezone.utc).isoformat(),
+        "preflight": run_preflight(config),
         "watcher_ran": False,
         "server_reachable": False,
         "pipeline_status": None,
@@ -674,6 +746,7 @@ def run_fix(config: dict, dry_run: bool = False, target_stage: Optional[str] = N
             pr_description = candidate.get("pr_description") or ""
             description = pr_description or (
                 f"Pipeline stage {stage} has been failing ({candidate['classification']}).\n"
+                f"Underlying stage: {_base_stage_name(stage)}\n"
                 f"Reason: {candidate['reason']}\n\n"
                 f"Investigate the root cause and apply a minimal fix. "
                 f"Read the stage script, check git history, look at the error pattern."
@@ -684,8 +757,8 @@ def run_fix(config: dict, dry_run: bool = False, target_stage: Optional[str] = N
                 "provider": "claude",
                 "model": "claude-sonnet-4-6",
                 "scope": "backend/pipeline/",
-                "context_files": [
-                    f"backend/pipeline/{stage.split('_')[0]}*.py",
+                "context": [
+                    f"backend/pipeline/{_stage_file_prefix(stage)}*.py",
                     "backend/pipeline/lib/uk_ingestor.py",
                 ],
             }
@@ -696,6 +769,10 @@ def run_fix(config: dict, dry_run: bool = False, target_stage: Optional[str] = N
         return summary
 
     if summary.get("error"):
+        return summary
+
+    if not summary.get("preflight", {}).get("ok"):
+        log.warning("Preflight failed — fix dispatch disabled for this run.")
         return summary
 
     # Reload observations after watcher cycle
@@ -907,6 +984,7 @@ def _write_run_results(path: Path, summary: dict, mode: str) -> None:
         f"**Mode:** {mode}",
         f"**Server reachable:** {'Yes' if summary.get('server_reachable') else 'No'}",
         f"**Watcher ran:** {'Yes' if summary.get('watcher_ran') else 'No'}",
+        f"**Preflight:** {'Pass' if summary.get('preflight', {}).get('ok') else 'Fail'}",
         f"**Active issues:** {len(summary.get('active_issues', []))}",
         f"**Investigated:** {len(summary.get('investigated_issues', []))}",
     ]

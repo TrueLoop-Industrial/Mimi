@@ -67,6 +67,23 @@ def _render(summary: dict) -> str:
     if error:
         lines += [f"> ⚠️ **{error}**", ""]
 
+    # ── Preflight ─────────────────────────────────────────────────────
+    preflight = summary.get("preflight")
+    if preflight:
+        failed = [c for c in preflight.get("checks", []) if not c.get("passed")]
+        lines += ["## Mimi Preflight", ""]
+        if not failed:
+            lines += ["✅ Mimi can observe and dispatch from the configured workspace.", ""]
+        else:
+            lines += [
+                f"⚠️ **{len(failed)} preflight check(s) failed** — fix dispatch is not trustworthy.",
+                "",
+            ]
+            for check in failed:
+                detail = f" ({check.get('detail')})" if check.get("detail") else ""
+                lines.append(f"- `{check.get('name', '?')}`{detail}")
+            lines.append("")
+
     # ── Pipeline health summary ────────────────────────────────────────
     if server_ok:
         if not active_issues:
