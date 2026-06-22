@@ -128,3 +128,4 @@ watcher:
   check_interval_seconds: 900              # 15 min between polls (--daemon mode)
   auto_fix_max_retries: 2                  # retry a failing stage this many times before pr-required
   max_fix_cost_usd: 1.00                   # abort overnight fix loop if cumulative cost exceeds this
+  static_analysis_enabled: true            # run ruff + mypy on changed files each cycle; flag new violations

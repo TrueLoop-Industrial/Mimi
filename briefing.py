@@ -166,6 +166,38 @@ def _render(summary: dict) -> str:
                 "",
             ]
 
+    # ── Static analysis (ruff/mypy on changed files) ──────────────────
+    try:
+        import json
+        obs_file = _MIMI_DIR / "pipeline_observations.json"
+        if obs_file.exists():
+            sa = json.loads(obs_file.read_text()).get("static_analysis")
+            if sa and sa.get("ran"):
+                violations = sa.get("violations", [])
+                lines += ["## Code Quality (ruff / mypy)", ""]
+                if not violations:
+                    n_changed = len(sa.get("changed_files", []))
+                    lines += [f"✅ Clean — {n_changed} changed file(s), 0 violations.", ""]
+                else:
+                    n_ruff = sum(1 for v in violations if v["tool"] == "ruff")
+                    n_mypy = sum(1 for v in violations if v["tool"] == "mypy")
+                    lines += [
+                        f"⚠️ **{len(violations)} violation(s)** on changed files "
+                        f"(ruff: {n_ruff}, mypy: {n_mypy}):",
+                        "",
+                    ]
+                    for v in violations[:20]:
+                        loc = f":{v['line']}" if v.get("line") else ""
+                        code = f" `{v['code']}`" if v.get("code") else ""
+                        lines.append(f"- **{v['tool']}**{code} `{v['file']}{loc}` — {v['message']}")
+                    if len(violations) > 20:
+                        lines.append(f"- _… and {len(violations) - 20} more_")
+                    lines.append("")
+                if sa.get("error"):
+                    lines += [f"> ⚠️ tool error: {sa['error']}", ""]
+    except Exception:
+        pass
+
     # ── PR outcomes (recent) ──────────────────────────────────────────
     try:
         import json

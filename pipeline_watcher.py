@@ -576,6 +576,55 @@ def _resolve_self_healed(status: dict, observations: dict) -> list[str]:
     return resolved
 
 
+# ── Static-analysis pass ─────────────────────────────────────────────────
+
+def _run_static_analysis(config: dict, observations: dict) -> None:
+    """Run ruff + mypy over changed files and record findings in observations.
+
+    Stores the result under the top-level ``static_analysis`` key so it is
+    surfaced alongside pipeline-health observations (briefing + --status).
+    Enabled by default; disable with ``watcher.static_analysis_enabled: false``.
+    """
+    if not config.get("watcher", {}).get("static_analysis_enabled", True):
+        return
+
+    try:
+        from static_analysis import scan  # stdlib-only module; local import keeps --status light
+    except Exception as exc:
+        log.warning(f"Static analysis unavailable: {exc}")
+        return
+
+    base_branch = config.get("base_branch", "main")
+    log.info("Running static analysis (ruff + mypy) on changed files...")
+    try:
+        result = scan(WORKSPACE, base_branch)
+    except Exception as exc:
+        log.warning(f"Static analysis failed: {exc}")
+        return
+
+    result["checked_at"] = datetime.now(timezone.utc).isoformat()
+    observations["static_analysis"] = result
+
+    violations = result.get("violations", [])
+    if not result.get("ran"):
+        log.info("  no changed Python files — static analysis skipped")
+    elif not violations:
+        log.info(
+            f"  static analysis clean — {len(result.get('changed_files', []))} "
+            f"changed file(s), 0 violations"
+        )
+    else:
+        n_files = len({v["file"] for v in violations})
+        n_ruff = sum(1 for v in violations if v["tool"] == "ruff")
+        n_mypy = sum(1 for v in violations if v["tool"] == "mypy")
+        log.info(
+            f"  ⚠ {len(violations)} violation(s) across {n_files} file(s) "
+            f"(ruff: {n_ruff}, mypy: {n_mypy}) — flagged in observations"
+        )
+    if result.get("error"):
+        log.warning(f"  static analysis tool error: {result['error']}")
+
+
 # ── Main check ─────────────────────────────────────────────────────────
 
 def run_check(config: dict) -> None:
@@ -607,6 +656,9 @@ def run_check(config: dict) -> None:
     healed = _resolve_self_healed(status, observations)
     if healed:
         log.info(f"Self-healed: {', '.join(healed)}")
+
+    # Static-analysis pass: flag new ruff/mypy violations on changed files
+    _run_static_analysis(config, observations)
 
     log.info("Enriching issues...")
     issues = enrich_issues(status, observations)
@@ -723,6 +775,32 @@ def show_status() -> None:
                 f"{data.get('last_action','?'):<14} "
                 f"{pr}"
             )
+
+    sa = obs.get("static_analysis")
+    if sa:
+        print()
+        checked = (sa.get("checked_at") or "")[:16]
+        violations = sa.get("violations", [])
+        if not sa.get("ran"):
+            print(f"Static analysis ({checked}): no changed Python files")
+        elif not violations:
+            n_changed = len(sa.get("changed_files", []))
+            print(f"Static analysis ({checked}): clean — {n_changed} changed file(s), 0 violations")
+        else:
+            n_ruff = sum(1 for v in violations if v["tool"] == "ruff")
+            n_mypy = sum(1 for v in violations if v["tool"] == "mypy")
+            print(
+                f"Static analysis ({checked}): {len(violations)} violation(s) "
+                f"(ruff: {n_ruff}, mypy: {n_mypy})"
+            )
+            for v in violations[:15]:
+                loc = f":{v['line']}" if v.get("line") else ""
+                code = f" {v['code']}" if v.get("code") else ""
+                print(f"  [{v['tool']}]{code} {v['file']}{loc} — {v['message']}")
+            if len(violations) > 15:
+                print(f"  ... and {len(violations) - 15} more")
+        if sa.get("error"):
+            print(f"  ⚠ tool error: {sa['error']}")
 
     recent = obs.get("actions_log", [])[:8]
     if recent:
