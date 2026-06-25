@@ -97,12 +97,89 @@ class PrOutcome(TypedDict):
 
 # ── Observations state ─────────────────────────────────────────────────
 
+# Resolved stage entries older than this are pruned on load
+_RESOLVED_TTL_DAYS = 30
+
+# Sentinel used for the batch-resolved timestamp that got written during
+# the March 2026 schema incident — any resolved_at matching this exact
+# second should be treated as a corrupt timestamp and re-derived.
+_CORRUPT_RESOLVED_TS = "2026-03-26T09:15:00.000000+00:00"
+
+# Stages where a zero-company success is a meaningful success signal.
+# Most work stages should process rows; treating zero-work successes as
+# self-heals hides real failures.
+_ZERO_WORK_SUCCESS_OK = {"webhook-coverage_snapshot", "coverage_snapshot"}
+
+
+def _base_stage_name(stage: str) -> str:
+    """Return the actual pipeline stage name without Mimi/webhook decoration."""
+    return stage.removeprefix("webhook-")
+
+
+def _stage_file_prefix(stage: str) -> str:
+    return _base_stage_name(stage).split("_")[0]
+
+
+def _is_meaningful_success(run: dict) -> bool:
+    if run.get("execution_status") != "success":
+        return False
+    if (run.get("total_errors") or 0) > 0:
+        return False
+
+    stage = run.get("workflow_name", "")
+    processed = run.get("total_companies_processed") or 0
+    return processed > 0 or stage in _ZERO_WORK_SUCCESS_OK
+
+
+def _sanitise_observations(obs: dict) -> dict:
+    """
+    In-place cleanup of known corruption and TTL pruning.
+    Called on every load so the state stays healthy over time.
+    """
+    now = datetime.now(timezone.utc)
+    ttl_cutoff = now.timestamp() - (_RESOLVED_TTL_DAYS * 86_400)
+
+    stages = obs.get("stages", {})
+    to_delete: list[str] = []
+
+    for stage, data in stages.items():
+        resolved = data.get("resolved_at")
+
+        # Fix corrupt batch-resolved timestamp — derive from last_action_at instead
+        if resolved == _CORRUPT_RESOLVED_TS:
+            fallback = data.get("last_action_at") or data.get("last_seen_at")
+            if fallback:
+                data["resolved_at"] = fallback
+                resolved = fallback
+                log.debug(f"  sanitise: fixed corrupt resolved_at for {stage} → {resolved}")
+            else:
+                data["resolved_at"] = None
+                resolved = None
+
+        # Prune resolved entries past TTL
+        if resolved:
+            try:
+                resolved_ts = datetime.fromisoformat(resolved).timestamp()
+                if resolved_ts < ttl_cutoff:
+                    to_delete.append(stage)
+            except (ValueError, TypeError):
+                # Unparseable timestamp — null it out so it doesn't block action
+                data["resolved_at"] = None
+
+    for stage in to_delete:
+        del stages[stage]
+        log.debug(f"  sanitise: pruned stale resolved stage {stage} (>{_RESOLVED_TTL_DAYS}d old)")
+
+    obs["stages"] = stages
+    return obs
+
+
 def load_observations() -> dict:
     if OBSERVATIONS_FILE.exists():
         obs = json.loads(OBSERVATIONS_FILE.read_text())
         if "pr_outcomes" not in obs:
             obs["pr_outcomes"] = []
-        return obs
+        return _sanitise_observations(obs)
     return {"version": 1, "last_check": None, "stages": {}, "actions_log": [], "pr_outcomes": []}
 
 
@@ -201,14 +278,111 @@ def record_pr_outcome(
         obs["pr_outcomes"] = outcomes[-50:]
 
 
+# ── PR outcome polling (V1↔V2 feedback loop) ──────────────────────────
+
+def poll_pr_outcomes(obs: dict) -> int:
+    """
+    Check open Mimi-dispatched branches against GitHub and update
+    pr_outcomes + stage observations accordingly.
+
+    Uses `gh pr view <branch>` — requires `gh` CLI to be authenticated.
+    Returns the number of outcomes updated.
+    """
+    import subprocess as _sp
+
+    outcomes: list[dict] = obs.get("pr_outcomes", [])
+    open_prs = [p for p in outcomes if p.get("merged") is None and not p.get("closed_at")]
+    if not open_prs:
+        return 0
+
+    updated = 0
+    now = datetime.now(timezone.utc).isoformat()
+
+    for pr in open_prs:
+        branch = pr.get("pr_branch", "")
+        stage = pr.get("stage", "")
+        if not branch:
+            continue
+
+        try:
+            result = _sp.run(
+                ["gh", "pr", "view", branch, "--json", "state,mergedAt,title"],
+                capture_output=True, text=True, timeout=15,
+            )
+            if result.returncode != 0:
+                # Branch has no PR yet (or gh couldn't find it) — skip silently
+                continue
+
+            import json as _json
+            data = _json.loads(result.stdout)
+            state = data.get("state", "")  # OPEN | MERGED | CLOSED
+            merged_at = data.get("mergedAt")
+
+            if state == "MERGED":
+                pr["merged"] = True
+                pr["closed_at"] = merged_at or now
+                pr["notes"] = (pr.get("notes") or "") + " [auto-polled: merged]"
+                mark_resolved(obs, stage)
+                log.info(f"  poll_pr_outcomes: {branch} merged → resolved {stage}")
+                updated += 1
+
+            elif state == "CLOSED":
+                pr["merged"] = False
+                pr["closed_at"] = now
+                pr["notes"] = (pr.get("notes") or "") + " [auto-polled: closed without merge]"
+                # Clear pr_branch on stage so a fresh dispatch can happen if needed
+                if stage in obs.get("stages", {}):
+                    obs["stages"][stage]["pr_branch"] = None
+                log.info(f"  poll_pr_outcomes: {branch} closed (no merge) for {stage}")
+                updated += 1
+
+        except Exception as exc:
+            log.debug(f"  poll_pr_outcomes: could not check {branch}: {exc}")
+
+    return updated
+
+
 # ── Status fetch ───────────────────────────────────────────────────────
 
-def fetch_status(base_url: str, secret: str) -> dict:
-    url = f"{base_url.rstrip('/')}/api/admin/status"
+_FETCH_MAX_RETRIES = 3
+_FETCH_BACKOFF_BASE = 5  # seconds; doubles each retry (5 → 10 → 20)
+
+
+def fetch_status(base_url: str, secret: str, health_path: str = "/api/admin/status") -> dict:
+    """
+    Fetch the admin status snapshot with exponential backoff retry.
+    Raises on final failure so callers can log and skip the cycle.
+    """
+    import time as _time
+
+    path = health_path if health_path.startswith("/") else f"/{health_path}"
+    url = f"{base_url.rstrip('/')}{path}"
     headers = {"Authorization": f"Bearer {secret}"}
-    resp = httpx.get(url, headers=headers, timeout=30.0, follow_redirects=True)
-    resp.raise_for_status()
-    return resp.json()
+    last_exc: Exception | None = None
+
+    for attempt in range(1, _FETCH_MAX_RETRIES + 1):
+        try:
+            resp = httpx.get(url, headers=headers, timeout=30.0, follow_redirects=True)
+            resp.raise_for_status()
+            return resp.json()
+        except (httpx.ConnectError, httpx.TimeoutException) as exc:
+            last_exc = exc
+            wait = _FETCH_BACKOFF_BASE * (2 ** (attempt - 1))
+            if attempt < _FETCH_MAX_RETRIES:
+                log.warning(
+                    f"Status fetch failed (attempt {attempt}/{_FETCH_MAX_RETRIES}): {exc} "
+                    f"— retrying in {wait}s"
+                )
+                _time.sleep(wait)
+            else:
+                log.error(
+                    f"Status fetch failed after {_FETCH_MAX_RETRIES} attempts: {exc}"
+                )
+        except httpx.HTTPStatusError as exc:
+            # 4xx/5xx are not retried — they indicate a real problem
+            raise
+
+    raise last_exc  # type: ignore[misc]
 
 
 # ── Admin API actions ──────────────────────────────────────────────────
@@ -225,10 +399,11 @@ def _post(base_url: str, secret: str, path: str, body: dict, timeout: int = 30) 
 
 
 def action_run_stage(base_url: str, secret: str, stage: str) -> bool:
+    base_stage = _base_stage_name(stage)
     return _post(
         base_url, secret,
         "/api/admin/run-stage",
-        {"stage_name": stage, "batch_size": 500, "country": "GB"},
+        {"stage_name": base_stage, "batch_size": 500, "country": "GB"},
     )
 
 
@@ -283,8 +458,8 @@ def auto_retry_stage(stage: str, config: dict, observations: dict) -> AutoRetryR
 
 def draft_fix(issue: dict, config: dict) -> DraftFixResult:
     """
-    Dispatch a pr-required issue to Mimi's TaskOrchestrator using the
-    pipeline_fix_reactive template. Retries once on failure.
+    Dispatch a pr-required issue to Mimi's TaskOrchestrator with a
+    self-contained task description. Retries once on failure.
     Returns DraftFixResult with branch, success, and error.
     """
     mimi_dir = str(MIMI_DIR)
@@ -307,16 +482,24 @@ def draft_fix(issue: dict, config: dict) -> DraftFixResult:
     ts = datetime.now(timezone.utc).strftime("%m%d%H%M")
     task_id = f"mimi-fix-{safe}-{ts}"
 
+    base_stage = _base_stage_name(stage)
+    description = (
+        f"Pipeline stage {stage} has been classified as requiring a code fix.\n"
+        f"Underlying stage: {base_stage}\n"
+        f"Reason: {issue.get('reason', 'No classifier reason supplied.')}\n\n"
+        "Diagnose the root cause and apply the smallest safe fix. Read the "
+        "stage script first, check recent git history for that script, and run "
+        "the relevant backend tests before calling task_complete."
+    )
+
     task = {
         "id": task_id,
-        "template": "pipeline_fix_reactive",
-        "stage": stage,
-        "issue_description": issue.get("reason", ""),
-        "failure_pattern": issue.get("pr_description", f"Pipeline stage {stage} has been failing repeatedly."),
+        "description": description,
+        "stage": base_stage,
         "provider": "claude",
         "scope": "backend/pipeline/",
         "context": [
-            f"backend/pipeline/{stage.split('_')[0]}*.py",
+            f"backend/pipeline/{_stage_file_prefix(stage)}*.py",
             "backend/pipeline/lib/uk_ingestor.py",
         ],
     }
@@ -329,12 +512,13 @@ def draft_fix(issue: dict, config: dict) -> DraftFixResult:
             orch = TaskOrchestrator(str(CONFIG_FILE))
             task_result = orch.run_task(task)
             branch = task_result.get("branch", "")
-            if branch:
+            status = task_result.get("status", "unknown")
+            if branch and status == "complete":
                 log.info(f"    Orchestrator finished — branch: {branch}")
                 return {"branch": branch, "success": True, "error": None}
-            last_error = "orchestrator returned empty branch"
+            last_error = task_result.get("error") or f"orchestrator status: {status}"
             log.warning(
-                f"    Attempt {attempt}: empty branch — "
+                f"    Attempt {attempt}: {last_error} — "
                 f"{'retrying' if attempt < max_attempts else 'giving up'}"
             )
         except Exception as exc:
@@ -381,7 +565,7 @@ def _resolve_self_healed(status: dict, observations: dict) -> list[str]:
         if not runs:
             continue
         latest = runs[0]  # Most recent run (desc order)
-        if latest.get("execution_status") == "success":
+        if _is_meaningful_success(latest):
             mark_resolved(observations, stage)
             resolved.append(stage)
             log.info(
@@ -390,6 +574,55 @@ def _resolve_self_healed(status: dict, observations: dict) -> list[str]:
                 f"0 errors) — auto-resolved"
             )
     return resolved
+
+
+# ── Static-analysis pass ─────────────────────────────────────────────────
+
+def _run_static_analysis(config: dict, observations: dict) -> None:
+    """Run ruff + mypy over changed files and record findings in observations.
+
+    Stores the result under the top-level ``static_analysis`` key so it is
+    surfaced alongside pipeline-health observations (briefing + --status).
+    Enabled by default; disable with ``watcher.static_analysis_enabled: false``.
+    """
+    if not config.get("watcher", {}).get("static_analysis_enabled", True):
+        return
+
+    try:
+        from static_analysis import scan  # stdlib-only module; local import keeps --status light
+    except Exception as exc:
+        log.warning(f"Static analysis unavailable: {exc}")
+        return
+
+    base_branch = config.get("base_branch", "main")
+    log.info("Running static analysis (ruff + mypy) on changed files...")
+    try:
+        result = scan(WORKSPACE, base_branch)
+    except Exception as exc:
+        log.warning(f"Static analysis failed: {exc}")
+        return
+
+    result["checked_at"] = datetime.now(timezone.utc).isoformat()
+    observations["static_analysis"] = result
+
+    violations = result.get("violations", [])
+    if not result.get("ran"):
+        log.info("  no changed Python files — static analysis skipped")
+    elif not violations:
+        log.info(
+            f"  static analysis clean — {len(result.get('changed_files', []))} "
+            f"changed file(s), 0 violations"
+        )
+    else:
+        n_files = len({v["file"] for v in violations})
+        n_ruff = sum(1 for v in violations if v["tool"] == "ruff")
+        n_mypy = sum(1 for v in violations if v["tool"] == "mypy")
+        log.info(
+            f"  ⚠ {len(violations)} violation(s) across {n_files} file(s) "
+            f"(ruff: {n_ruff}, mypy: {n_mypy}) — flagged in observations"
+        )
+    if result.get("error"):
+        log.warning(f"  static analysis tool error: {result['error']}")
 
 
 # ── Main check ─────────────────────────────────────────────────────────
@@ -401,10 +634,12 @@ def run_check(config: dict) -> None:
     watcher_cfg = config["watcher"]
     base_url: str = watcher_cfg["base_url"]
     secret: str = watcher_cfg["admin_secret"]
+    health_path: str = watcher_cfg.get("health_path", "/api/admin/status")
+    actions_enabled: bool = watcher_cfg.get("actions_enabled", False)
 
     log.info("Fetching status snapshot...")
     try:
-        status = fetch_status(base_url, secret)
+        status = fetch_status(base_url, secret, health_path)
     except Exception as exc:
         log.error(f"Status fetch failed: {exc}")
         return
@@ -412,10 +647,18 @@ def run_check(config: dict) -> None:
     observations = load_observations()
     observations["last_check"] = datetime.now(timezone.utc).isoformat()
 
+    # PR feedback pass: update any open Mimi branches from GitHub
+    pr_updates = poll_pr_outcomes(observations)
+    if pr_updates:
+        log.info(f"PR outcomes updated: {pr_updates} branch(es) resolved")
+
     # Self-heal pass: resolve stages whose latest run succeeded without calling Claude
     healed = _resolve_self_healed(status, observations)
     if healed:
         log.info(f"Self-healed: {', '.join(healed)}")
+
+    # Static-analysis pass: flag new ruff/mypy violations on changed files
+    _run_static_analysis(config, observations)
 
     log.info("Enriching issues...")
     issues = enrich_issues(status, observations)
@@ -449,15 +692,24 @@ def run_check(config: dict) -> None:
         log.info(f"    reason: {reason}")
 
         if action == "auto-fix":
-            retry_result = auto_retry_stage(stage, config, observations)
-            outcome = retry_result["outcome"]
-            if retry_result["escalated"]:
-                action = "pr-required"
+            if actions_enabled:
+                retry_result = auto_retry_stage(stage, config, observations)
+                outcome = retry_result["outcome"]
+                if retry_result["escalated"]:
+                    action = "pr-required"
+            else:
+                outcome = "auto_fix_disabled"
+                log.info("    auto-fix disabled by watcher config")
 
         if action == "auto-cancel":
-            ok = action_cancel_stage(base_url, secret, stage)
-            outcome = "cancelled" if ok else "failed"
-            log.info(f"    cancel-stage → {outcome}")
+            if actions_enabled:
+                base_stage = _base_stage_name(stage)
+                ok = action_cancel_stage(base_url, secret, base_stage)
+                outcome = "cancelled" if ok else "failed"
+                log.info(f"    cancel-stage → {outcome}")
+            else:
+                outcome = "auto_cancel_disabled"
+                log.info("    auto-cancel disabled by watcher config")
 
         if action == "pr-required":
             existing_branch = observations.get("stages", {}).get(stage, {}).get("pr_branch")
@@ -465,6 +717,9 @@ def run_check(config: dict) -> None:
                 log.info(f"    PR already open: {existing_branch} — suppressing")
                 action = "suppress"
                 outcome = f"existing_pr:{existing_branch}"
+            elif not actions_enabled:
+                outcome = "dispatch_disabled"
+                log.info("    dispatch disabled by watcher config")
             else:
                 log.info(f"    Dispatching to Mimi orchestrator...")
                 fix_result = draft_fix(result, config)
@@ -520,6 +775,32 @@ def show_status() -> None:
                 f"{data.get('last_action','?'):<14} "
                 f"{pr}"
             )
+
+    sa = obs.get("static_analysis")
+    if sa:
+        print()
+        checked = (sa.get("checked_at") or "")[:16]
+        violations = sa.get("violations", [])
+        if not sa.get("ran"):
+            print(f"Static analysis ({checked}): no changed Python files")
+        elif not violations:
+            n_changed = len(sa.get("changed_files", []))
+            print(f"Static analysis ({checked}): clean — {n_changed} changed file(s), 0 violations")
+        else:
+            n_ruff = sum(1 for v in violations if v["tool"] == "ruff")
+            n_mypy = sum(1 for v in violations if v["tool"] == "mypy")
+            print(
+                f"Static analysis ({checked}): {len(violations)} violation(s) "
+                f"(ruff: {n_ruff}, mypy: {n_mypy})"
+            )
+            for v in violations[:15]:
+                loc = f":{v['line']}" if v.get("line") else ""
+                code = f" {v['code']}" if v.get("code") else ""
+                print(f"  [{v['tool']}]{code} {v['file']}{loc} — {v['message']}")
+            if len(violations) > 15:
+                print(f"  ... and {len(violations) - 15} more")
+        if sa.get("error"):
+            print(f"  ⚠ tool error: {sa['error']}")
 
     recent = obs.get("actions_log", [])[:8]
     if recent:
@@ -582,7 +863,10 @@ def main() -> None:
         )
         sys.exit(1)
 
-    interval = args.interval or config["watcher"].get("interval_seconds", 900)
+    interval = args.interval or config["watcher"].get(
+        "check_interval_seconds",
+        config["watcher"].get("interval_seconds", 900),
+    )
 
     if args.once:
         run_check(config)
